@@ -87,6 +87,11 @@ for n in range(4):
 
     df['temp_estymowana'] = estimates
 
+    # ==== ZAPIS DO DANYCH DO CSV =====
+
+    out_file = f'../results/results_{n:02d}.csv'
+    df.dropna().reset_index(drop=True).to_csv(out_file, index=False)
+
     # ==========================================
     # WIZUALIZACJA
     # ==========================================
