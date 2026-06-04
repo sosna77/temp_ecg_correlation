@@ -7,26 +7,39 @@ import argparse
 import matplotlib.pyplot as plt
 from scipy.signal import butter, sosfiltfilt, convolve, find_peaks, medfilt
 from scipy.interpolate import interp1d
+import scienceplots
 
 def calculate_time_offset(temp_path, ecg_path):
     """
-    Automatycznie wyciąga daty z nazw plików i oblicza różnicę w sekundach.
+    Odporna na błędy funkcja wyciągająca daty. 
+    Ignoruje śmieci w nazwach i podwójne roczniki (np. 2025-2025 lub wstawki w środku).
     """
-    temp_name = Path(temp_path).name
-    ecg_name = Path(ecg_path).name
-    
-    # Szuka: YYYY-MM-DD_HH-MM-SS
-    temp_match = re.search(r'(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})', temp_name)
-    # Szuka: YYYY-MM-DD-HH-MM-SS bezpośrednio przed rozszerzeniem .csv
-    ecg_match = re.search(r'(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2})\.csv', ecg_name)
-    
-    if not temp_match or not ecg_match:
-        raise ValueError(f"Nie udało się sparsować dat z nazw plików:\nTemp: {temp_name}\nEKG: {ecg_name}")
+    def parse_date(filename):
+        name = Path(filename).name
+        # Wyciągamy wszystkie sekwencje cyfr z nazwy pliku
+        parts = re.findall(r'\d+', name)
         
-    temp_dt = datetime.strptime(temp_match.group(1), "%Y-%m-%d_%H-%M-%S")
-    ecg_dt = datetime.strptime(ecg_match.group(1), "%Y-%m-%d-%H-%M-%S")
+        valid_parts = []
+        year_found = False
+        for p in parts:
+            # Zatrzymujemy tylko pierwszy napotkany rok (4 cyfry), odrzucając duplikaty
+            if len(p) == 4 and not year_found:
+                valid_parts.append(p)
+                year_found = True
+            # Zatrzymujemy bloki 1- lub 2-cyfrowe (dodając wiodące zero, np. '1' -> '01')
+            elif len(p) <= 2:
+                valid_parts.append(p.zfill(2))
+                
+        if len(valid_parts) < 6:
+            raise ValueError(f"Nie udało się zrekonstruować 6-członowej daty dla: {name}")
+            
+        # Składamy 6 pierwszych dopasowań (ignorując końcówki takie jak '+1' na 7. pozycji)
+        dt_str = f"{valid_parts[0]}-{valid_parts[1]}-{valid_parts[2]} {valid_parts[3]}:{valid_parts[4]}:{valid_parts[5]}"
+        return datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
+
+    temp_dt = parse_date(temp_path)
+    ecg_dt = parse_date(ecg_path)
     
-    # Różnica czasu w sekundach (EKG start - Temp start)
     return (ecg_dt - temp_dt).total_seconds()
 
 def apply_bandpass_filter(ecg_sig, fs=500, lowcut=0.5, highcut=45.0, order=3):
@@ -53,7 +66,7 @@ def peak_finding(integrated_ecg):
     prominence_thr = 0.5 * (peak_level - noise_floor)
 
     peaks, _ = find_peaks(integrated_ecg, distance=dist, prominence=prominence_thr)
-    return peaks / fs
+    return peaks / fs, prominence_thr
 
 def get_hr(peaks, time_offset=0.0):
     """Konwersja pików na HR, przyjmuje przesunięcie czasowe w sekundach"""
@@ -78,14 +91,14 @@ def main(idx):
     ecg_paths = [
         '/home/sosna/sosna_docs/programming_projects/temp_ecg_correlation/raw_data/GS_2025-11-05-9-27-30/2025-2025-11-05-09-27-25.csv',
         '/home/sosna/sosna_docs/programming_projects/temp_ecg_correlation/raw_data/JM-2025-11-06-9-44-23/EKG-2025-11-06-09-44-06.csv',
-        '/home/sosna/sosna_docs/programming_projects/temp_ecg_correlation/raw_data/MB_2025-10-31-9-40-21/EKG-2025-11-06-09-44-06.csv',
+        '/home/sosna/sosna_docs/programming_projects/temp_ecg_correlation/raw_data/MB_2025-10-31-9-40-21/EKG_2025-10-31-09-40-04.csv',
         '/home/sosna/sosna_docs/programming_projects/temp_ecg_correlation/raw_data/PP_2025-10-30-9-28-27/EKG_2025-10-30-2025-09-28-10.csv'
     ]
     temp_paths = [
         '/home/sosna/sosna_docs/programming_projects/temp_ecg_correlation/raw_data/GS_2025-11-05-9-27-30/2025-11-05_09-05-29+1_WYQKBC_temperature_GS.csv',
         '/home/sosna/sosna_docs/programming_projects/temp_ecg_correlation/raw_data/JM-2025-11-06-9-44-23/2025-11-06_08-42-29+1_WYQKBC_temperature.csv',
         '/home/sosna/sosna_docs/programming_projects/temp_ecg_correlation/raw_data/MB_2025-10-31-9-40-21/2025-10-31_08-51-05+1_WYQKBC_temperature_MB.csv',
-        '/home/sosna/sosna_docs/programming_projects/temp_ecg_correlation/raw_data/PP_2025-10-30-9-28-27/2025-10-30_08-42-19+1_WYQKBC_temperature_PPcsv'
+        '/home/sosna/sosna_docs/programming_projects/temp_ecg_correlation/raw_data/PP_2025-10-30-9-28-27/2025-10-30_08-42-19+1_WYQKBC_temperature_PP.csv'
     ]
     
     ecg_path = ecg_paths[idx]
@@ -109,7 +122,11 @@ def main(idx):
     df_temp = df_temp.drop(columns=['time']).set_index('ts')
 
     # ====== PREPROCESSING (Algorytm Pan-Tompkinsa) + plot =====
-    fig, axs = plt.subplots(2, 3, figsize=(18,12))
+    plt.style.use(['science', 'ieee', 'std-colors', 'grid'])
+    plt.rcParams['figure.dpi'] = 100
+    # plt.style.use('seaborn-v0_8-whitegrid')
+
+    fig, axs = plt.subplots(2, 3, figsize=(8,5), constrained_layout=True)
     axs = axs.flatten()
     
     window = 5          
@@ -117,28 +134,45 @@ def main(idx):
     ts = np.linspace(0, window, len(ecg[:end_point]))
 
     ecg_filtered = apply_bandpass_filter(ecg)
-    axs[0].plot(ts, ecg_filtered[:end_point])
-    axs[0].set_title('Filtr Butterwortha')
+    ax = axs[0]
+    ax.plot(ts, ecg_filtered[:end_point], color='C0', lw=0.5)
+    ax.set_title('Filtr Butterwortha')
+    ax.set_xlabel('czas [s]')
+    ax.set_ylabel('amplituda [a.u.]')
 
     ecg_diff = ecg_differentiate(ecg_filtered)
-    axs[1].plot(ts, ecg_diff[:end_point])
-    axs[1].set_title('Sygnał zróżniczkowany')
+    ax = axs[1]
+    ax.plot(ts, ecg_diff[:end_point], color='C0', lw=0.5)
+    ax.set_title('Sygnał zróżniczkowany')
+    ax.set_xlabel('czas [s]')
+    ax.set_ylabel('szybkość zmian [a.u./s]')
 
     ecg_squared = ecg_diff**2
-    axs[2].plot(ts, ecg_squared[:end_point])
-    axs[2].set_title('Sygnał skwadracony')
+    ax = axs[2]
+    ax.plot(ts, ecg_squared[:end_point], color='C0', lw=0.5)
+    ax.set_title('Sygnał skwadracony')
+    ax.set_xlabel('czas [s]')
+    ax.set_ylabel('moc chwilowa [a.u.]')
 
     ecg_integrated = moving_window_integration(ecg_squared)
-    axs[3].plot(ts, ecg_integrated[:end_point])
-    axs[3].set_title('Sygnał scałkowany')
+    r_peaks, prominence_thr = peak_finding(ecg_integrated)
+    ax = axs[3]
+    ax.axhline(prominence_thr, linestyle='--', color='C3', label='Próg detekcji', lw=0.5)
+    ax.plot(ts, ecg_integrated[:end_point], color='C0', lw=0.5, label='EKG')
+    ax.set_title('Sygnał scałkowany')
+    ax.set_xlabel('czas [s]')
+    ax.set_ylabel('energia sygnału [a.u.]')
+    ax.legend(loc='upper left')
     
     # ======== EKSTRAKCJA HR ===========
-    r_peaks = peak_finding(ecg_integrated)
     t_hr, hr_data = get_hr(r_peaks, time_offset=offset)
 
     mask = (t_hr >= offset) & (t_hr < offset + window)
-    axs[4].plot(t_hr[mask] - offset, hr_data[mask]) 
-    axs[4].set_title(f'HR (pierwsze {window}s EKG)')
+    ax = axs[4]
+    ax.plot(t_hr[mask] - offset, hr_data[mask], color='C1', lw=1.2) 
+    ax.set_title(f'HR (pierwsze {window}s EKG)')
+    ax.set_xlabel('czas [s]')
+    ax.set_ylabel('HR [BPM]')
 
     # ====== SYNCHRONICAZJA HR Z TEMP ======
     target_time = df_temp.index.to_numpy()
@@ -146,19 +180,37 @@ def main(idx):
 
     # ===== WYNIKOWA DATAFRAME =====
     df_final = pd.DataFrame({
-        'ts': target_time,
+        'ts': target_time/60,
         'temp': df_temp['temperature'].to_numpy(),
         'hr': hr_synchronized
     })
 
-    df_final_plot = df_final.dropna().reset_index(drop=True)
+    df_final = df_final.dropna().reset_index(drop=True)
+
+    # Obliczenie rzeczywistego kroku próbkowania w sekundach (mediana chroni przed lukami)
+    # df_final['ts'] jest w minutach, więc mnożymy przez 60
+    dt_sec = np.median(np.diff(df_final['ts'])) * 60.0
     
-    axs[5].plot(df_final_plot['ts'], df_final_plot['hr'], label='HR', color='C1')
-    ax2 = axs[5].twinx()
-    ax2.plot(df_final_plot['ts'], df_final_plot['temp'], label='temp', color='C2')
-    axs[5].legend(loc='upper left')
-    ax2.legend(loc='upper right')
-    plt.tight_layout()
+    # Dynamiczne wyznaczenie okna (zabezpieczenie max(1, ...), żeby nie mieć okna 0)
+    window_hr_rows = max(1, int(60 / dt_sec))   # Cel: okno 60-sekundowe
+    window_temp_rows = max(1, int(300 / dt_sec)) # Cel: okno 5-minutowe (300s)
+
+    df_final['hr'] = df_final['hr'].rolling(window=window_hr_rows, center=True, min_periods=1).mean()
+    df_final['temp'] = df_final['temp'].rolling(window=window_temp_rows, center=True, min_periods=1).mean()
+
+    
+    
+    ax = axs[5]
+    ax.plot(df_final['ts'], df_final['hr'], label='HR', color='C1', lw=1.2)
+    ax2 = ax.twinx()
+    ax2.plot(df_final['ts'], df_final['temp'], label='temp', color='C2', lw=1.2)
+    ax.legend(loc='upper left')
+    ax2.legend(loc='lower right')
+    ax.set_xlabel('czas [min]')
+    ax.set_ylabel('HR [BPM]')
+    ax2.set_ylabel(r'temperatura [$^\circ$C]')
+    ax.set_title('HR i temperatura od czasu')
+    # plt.tight_layout()
 
 
     script_dir = Path(__file__).parent.resolve()
